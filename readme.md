@@ -1,12 +1,12 @@
-# Job Board Application - Observer Pattern Implementation
+# Job Board Application - Notification System Implementation
 
-A Flask-based job board application demonstrating the **Observer Pattern** for a notification system. When job seekers apply to jobs, employers (including subscribers who are "watching" jobs) are automatically notified through a decoupled, extensible notification system.
+A Flask-based job board application with an encapsulated notification system. When job seekers apply to jobs, employers (including subscribers who are "watching" jobs) are automatically notified through a decoupled, extensible notification system.
 
 ## Table of Contents
 
 - [Overview](#overview)
 - [Architecture & Class Diagram](#architecture--class-diagram)
-- [Observer Pattern Implementation](#observer-pattern-implementation)
+- [Notification System Implementation](#notification-system-implementation)
 - [Benefits of the Pattern](#benefits-of-the-pattern)
 - [Usage Examples](#usage-examples)
 - [Setup & Installation](#setup--installation)
@@ -17,14 +17,14 @@ This application implements a job board where:
 - **Employers** can post jobs and subscribe to watch other employers' jobs
 - **Job Seekers** can apply to jobs
 - **Notification System** automatically notifies all relevant employers when applications are received
-- The system uses the **Observer Pattern** to decouple application creation from notification logic
+- The system uses **encapsulated notification logic** to decouple application creation from notification logic
 
 ### Key Features
 
 - Job posting and management
 - Application submission
 - Job subscription system (multiple employers can watch the same job)
-- Automatic notifications via Observer Pattern
+- Automatic notifications via encapsulated notification system
 - Notification history with read/unread status
 - Interactive CLI menu
 - RESTful API endpoints
@@ -103,29 +103,6 @@ classDiagram
         +get_json()
     }
     
-    %% Observer Pattern Classes
-    class Observer {
-        <<abstract>>
-        +update(subject, *args, **kwargs)*
-    }
-    
-    class Subject {
-        <<abstract>>
-        -List~Observer~ _observers
-        +attach(observer)
-        +detach(observer)
-        +notify(*args, **kwargs)
-    }
-    
-    class ApplicationSubject {
-        +notify(application)
-    }
-    
-    class ApplicationObserver {
-        -function notification_function
-        +update(subject, **kwargs)
-    }
-    
     %% Relationships
     User "1" --> "1" Employer : has profile
     User "1" --> "1" Applicant : has profile
@@ -144,10 +121,6 @@ classDiagram
     Job "1" --> "*" JobSubscription : has subscribers
     
     Application "1" --> "*" Notification : creates via notify()
-    
-    ApplicationSubject --|> Subject : inherits
-    ApplicationObserver --|> Observer : implements
-    ApplicationSubject "1" --> "*" ApplicationObserver : notifies
     
     %% SQLAlchemy Model Inheritance
     User --|> db.Model : inherits
@@ -183,60 +156,15 @@ The application follows a **layered architecture** with clear separation of conc
 
 **Key Principle**: Controllers resolve IDs to objects, models work with domain objects.
 
-## Observer Pattern Implementation
+## Notification System Implementation
 
-### Pattern Structure
+### Design Approach
 
-The Observer Pattern consists of:
+The notification system uses **encapsulation** to decouple application creation from notification logic:
 
-1. **Subject** (Abstract): Maintains a list of observers and provides methods to attach/detach/notify
-2. **Observer** (Abstract): Defines the interface for objects that should be notified
-3. **ApplicationSubject** (Concrete Subject): Manages application-related events
-4. **ApplicationObserver** (Concrete Observer): Handles notification logic when applications are created
-
-### Implementation Code
-
-```python
-# App/controllers/observer.py
-from abc import ABC, abstractmethod
-from typing import List
-
-class Observer(ABC):
-    """Abstract observer interface"""
-    
-    @abstractmethod
-    def update(self, subject, *args, **kwargs):
-        """Called when the subject notifies observers"""
-        pass
-
-class Subject(ABC):
-    """Abstract subject interface"""
-    
-    def __init__(self):
-        self._observers: List[Observer] = []
-    
-    def attach(self, observer: Observer):
-        """Attach an observer to the subject"""
-        if observer not in self._observers:
-            self._observers.append(observer)
-    
-    def notify(self, *args, **kwargs):
-        """Notify all observers"""
-        for observer in self._observers:
-            observer.update(self, *args, **kwargs)
-
-class ApplicationObserver(Observer):
-    """Observer that handles application notifications"""
-    
-    def __init__(self, notification_function):
-        self.notification_function = notification_function
-    
-    def update(self, subject, *args, **kwargs):
-        """Handle application creation event"""
-        if 'application' in kwargs:
-            application = kwargs['application']
-            self.notification_function(application)
-```
+1. **Application Model**: Contains the `notify()` method that handles all notification creation
+2. **Encapsulation**: Notification logic is encapsulated within the `Application` model
+3. **Extensibility**: New notification types can be added by extending `Application.notify()`
 
 ### Integration with Application Creation
 
@@ -246,35 +174,87 @@ The notification system is integrated directly into the `Application` model:
 # App/models/applicant.py
 class Applicant(db.Model):
     def apply_to_job(self, job):
-        """Apply to a job - triggers notification system"""
+        """Apply to a job - triggers notification system
+        
+        Args:
+            job: Job object to apply to
+            
+        Returns:
+            tuple: (Application object, None) on success, (None, error_message) on failure
+        """
+        from App.models import Application
+        
+        if not job:
+            return None, "Job not found"
+        
+        # Check if already applied
+        existing = db.session.scalar(
+            db.select(Application).filter_by(job_id=job.id, applicant_id=self.user_id)
+        )
+        if existing:
+            return None, "Already applied to this job"
+        
         # Create application
         application = Application(job_id=job.id, applicant_id=self.user_id)
         db.session.add(application)
         db.session.commit()
         
         # Notify subscribers using Application's notify method
-        application.notify()  # Creates notifications for all subscribers
+        # This will automatically notify all subscribers (including job owner)
+        application.notify()
         
         return application, None
 
 # App/models/application.py
 class Application(db.Model):
     def notify(self):
-        """Notify all subscribers (including job owner) about this application"""
-        # Get the job and all subscribers
+        """Notify all subscribers (including job owner) about this application.
+        Creates notification records for all employers who should be notified:
+        - The job owner (always notified)
+        - All employers subscribed to watch this job
+        
+        Returns a list of created Notification objects.
+        """
+        from App.models import Job, JobSubscription, Notification, User
+        from App.controllers.notification import create_notification
+        
+        # Get the job
         job = db.session.get(Job, self.job_id)
+        if not job:
+            return []
+        
+        # Get applicant info
+        applicant_user = db.session.get(User, self.applicant_id)
+        applicant_name = applicant_user.username if applicant_user else "Unknown"
+        
+        # Get all subscribers for this job
         subscriptions = db.session.scalars(
             db.select(JobSubscription).filter_by(job_id=job.id)
         ).all()
         
         # Collect all employer IDs to notify (subscribers + job owner)
-        employer_ids = {job.employer_id}
+        employer_ids = set()
+        
+        # Add job owner
+        employer_ids.add(job.employer_id)
+        
+        # Add all subscribers
         for subscription in subscriptions:
             employer_ids.add(subscription.employer_id)
         
+        # Create notification message
+        message = f"New application received for '{job.title}' from {applicant_name}"
+        
         # Create notifications for all subscribers
+        notifications = []
         for employer_id in employer_ids:
-            create_notification(employer_id, job.id, self.id, message)
+            notification = create_notification(
+                employer_id=employer_id,
+                job_id=job.id,
+                application_id=self.id,
+                message=message
+            )
+            notifications.append(notification)
         
         return notifications
 ```
@@ -305,14 +285,14 @@ def apply_to_job(job_id, applicant_id):
     return applicant_profile.apply_to_job(job)  # Model receives Job object
 ```
 
-## Benefits of the Pattern
+## Benefits of the Design
 
-### Without Observer Pattern (Tightly Coupled)
+### Without Encapsulation (Tightly Coupled)
 
 **Problem**: Application creation logic is tightly coupled with notification logic. Adding new notification types requires modifying the application creation code.
 
 ```python
-# ❌ WITHOUT OBSERVER PATTERN - Tightly Coupled
+# ❌ WITHOUT ENCAPSULATION - Tightly Coupled
 def apply_to_job(job_id, applicant_id):
     # ... validation ...
     
@@ -351,9 +331,9 @@ def apply_to_job(job_id, applicant_id):
 - Difficult to test notification logic separately
 - Tight coupling makes code harder to maintain
 
-### With Observer Pattern (Loosely Coupled)
+### With Encapsulation (Loosely Coupled)
 
-**Solution**: Application creation and notification logic are decoupled. New notification types can be added without modifying existing code.
+**Solution**: Application creation and notification logic are decoupled through encapsulation. New notification types can be added by extending the `Application.notify()` method without modifying the application creation code.
 
 ```python
 # ✅ WITH ENCAPSULATED NOTIFICATION - Loosely Coupled
@@ -399,19 +379,26 @@ class Applicant(db.Model):
 ### Real-World Example: Adding Email Notifications
 
 ```python
-# ✅ Easy to add new notification type
-class EmailNotificationObserver(Observer):
-    def update(self, subject, *args, **kwargs):
-        if 'application' in kwargs:
-            application = kwargs['application']
-            send_email_notification(application)
+# ✅ Easy to add new notification type by extending Application.notify()
+# App/models/application.py
+class Application(db.Model):
+    def notify(self):
+        """Notify all subscribers (including job owner) about this application."""
+        # ... existing notification creation code ...
+        
+        # ✅ Add email notifications without changing apply_to_job()
+        for employer_id in employer_ids:
+            # Create database notification
+            notification = create_notification(...)
+            notifications.append(notification)
+            
+            # ✅ New: Send email notification
+            send_email_notification(employer_id, job, self)
+        
+        return notifications
 
-# Attach the new observer
-_email_observer = EmailNotificationObserver()
-_application_subject.attach(_email_observer)
-
-# ✅ apply_to_job() doesn't need any changes!
-# All observers are automatically notified
+# ✅ Applicant.apply_to_job() doesn't need any changes!
+# All notification logic is encapsulated in Application.notify()
 ```
 
 ## Usage Examples
@@ -463,7 +450,7 @@ flask job create "Software Engineer" "Looking for Python developer" 1
 **Apply to a Job:**
 ```bash
 flask application apply 1 2
-# This triggers the Observer Pattern - notifications are automatically created!
+# This triggers the notification system - notifications are automatically created!
 ```
 
 **Subscribe to a Job:**
@@ -495,7 +482,7 @@ curl -X POST http://localhost:5000/api/jobs/1/apply \
   -d '{"applicant_id": 2}'
 
 # Response: Application created
-# Observer Pattern automatically:
+# Notification system automatically:
 # 1. Notifies job owner
 # 2. Notifies all subscribers
 # 3. Creates notification records
@@ -616,7 +603,7 @@ The refactored architecture provides:
 
 ### Key Design Patterns Used
 
-- **Observer Pattern**: For notification system (can be extended for email, SMS, etc.)
+- **Encapsulation**: Notification logic is encapsulated in the `Application` model
 - **Repository Pattern**: Controllers act as repositories, resolving IDs to objects
 - **Domain Model Pattern**: Models contain business logic and relationships
 - **Layered Architecture**: Clear separation between presentation, business, and data layers
